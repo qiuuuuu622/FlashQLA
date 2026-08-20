@@ -42,12 +42,14 @@ def tilelang_fused_chunk_gdr_fwd(
     is_varlen,
     is_cp,
     state_v_first,
+    pool_indexed,
     block_DV=128,
 ):
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
     num_chunks = T.dynamic("num_chunks")
     raw_batch_size = T.dynamic("raw_batch_size")
+    num_state_slots = T.dynamic("num_state_slots")
     block_S = chunk_size
 
     if is_varlen:
@@ -76,15 +78,17 @@ def tilelang_fused_chunk_gdr_fwd(
             if state_v_first
             else (batch_size, num_chunks, H, DK, DV)
         )
+    state_batch_size = num_state_slots if pool_indexed else batch_size
     h0_shape = (
-        (batch_size, H, DV, DK)
+        (state_batch_size, H, DV, DK)
         if state_v_first
-        else (batch_size, H, DK, DV)
+        else (state_batch_size, H, DK, DV)
     )
+    final_state_batch_size = num_state_slots if pool_indexed else raw_batch_size
     ht_shape = (
-        (raw_batch_size, H, DV, DK)
+        (final_state_batch_size, H, DV, DK)
         if state_v_first
-        else (raw_batch_size, H, DK, DV)
+        else (final_state_batch_size, H, DK, DV)
     )
 
     @T.prim_func
@@ -96,6 +100,7 @@ def tilelang_fused_chunk_gdr_fwd(
         g: T.Tensor(g_shape, dtype=g_dtype),
         b: T.Tensor(b_shape, dtype=b_dtype),
         h0: T.Tensor(h0_shape, dtype=h0_dtype),
+        state_indices: T.Tensor([batch_size], dtype=seqlen_dtype),
         cu_seqlens: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
         chunk_offsets: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
         cp_seq_map: T.Tensor([batch_size], dtype=seqlen_dtype),
@@ -125,9 +130,17 @@ def tilelang_fused_chunk_gdr_fwd(
             chunk_start_idx = chunk_offsets[bb] if is_varlen else 0
 
             raw_batch_idx = T.alloc_var("int32")
+            state_slot = T.alloc_var("int32")
             raw_seq_end_idx = T.alloc_var("int32")
             need_store_final_state = T.alloc_var("bool")
             raw_batch_idx = cp_seq_map[bb] if is_cp else bb
+            state_slot = state_indices[raw_batch_idx] if pool_indexed else raw_batch_idx
+            if pool_indexed:
+                # Match SGLang's padding-sentinel convention without a
+                # separate torch.where kernel.  The final pool slot is the
+                # scratch lane and is never exposed as a live request slot.
+                if state_slot < 0:
+                    state_slot = num_state_slots - 1
             raw_seq_end_idx = (
                 raw_cu_seqlens[raw_batch_idx + 1] if is_cp else seq_end_idx
             )
@@ -199,12 +212,12 @@ def tilelang_fused_chunk_gdr_fwd(
                 if use_initial_state:
                     if state_v_first:
                         T.copy(
-                            h0[bb, bh, DV_start:DV_end, 0:DK],
+                            h0[state_slot, bh, DV_start:DV_end, 0:DK],
                             h_fragment,
                         )
                     else:
                         T.copy(
-                            h0[bb, bh, 0:DK, DV_start:DV_end],
+                            h0[state_slot, bh, 0:DK, DV_start:DV_end],
                             h_fragment,
                         )
                 else:
@@ -262,12 +275,12 @@ def tilelang_fused_chunk_gdr_fwd(
                     if state_v_first:
                         T.copy(
                             h_fragment,
-                            ht[raw_batch_idx, bh, DV_start:DV_end, 0:DK],
+                            ht[state_slot, bh, DV_start:DV_end, 0:DK],
                         )
                     else:
                         T.copy(
                             h_fragment,
-                            ht[raw_batch_idx, bh, 0:DK, DV_start:DV_end],
+                            ht[state_slot, bh, 0:DK, DV_start:DV_end],
                         )
 
             elif tx < 256:
@@ -654,6 +667,8 @@ def fused_gdr_fwd(
     cp_seq_map: torch.LongTensor | None = None,
     raw_cu_seqlens: torch.LongTensor | None = None,
     state_v_first: bool = False,
+    initial_state_indices: torch.Tensor | None = None,
+    block_DV_override: int | None = None,
 ):
     batch_size, num_tokens, Hg, K = k.shape
     _, _, H, V = v.shape
@@ -664,6 +679,10 @@ def fused_gdr_fwd(
     output_final_state = output_final_state or False
     output_h = output_h or False
     output_o = output_o if output_o is not None else True
+    pool_indexed = initial_state_indices is not None
+    if pool_indexed:
+        assert initial_state is not None
+        assert cp_seq_map is None, "pool-indexed Prefill does not support Auto-CP"
 
     if cu_seqlens is None:
         real_batch_size = batch_size
@@ -706,7 +725,12 @@ def fused_gdr_fwd(
         dtype=k.dtype,
         device=k.device,
     )
-    if raw_cu_seqlens is None:
+    if pool_indexed:
+        raw_cu_seqlens = torch.empty(
+            (real_batch_size + 1,), dtype=seqlen_dtype, device=k.device
+        )
+        final_state = initial_state
+    elif raw_cu_seqlens is None:
         raw_cu_seqlens = torch.empty(
             (real_batch_size + 1,), dtype=seqlen_dtype, device=k.device
         )
@@ -728,7 +752,10 @@ def fused_gdr_fwd(
     o = torch.empty_like(v)
 
     grid_size = real_batch_size * H
-    if grid_size >= TARGET_NUM_CTAS:
+    if block_DV_override is not None:
+        assert block_DV_override in (32, 64, 128)
+        block_DV = block_DV_override
+    elif grid_size >= TARGET_NUM_CTAS:
         block_DV = 128
     elif grid_size * 2 >= TARGET_NUM_CTAS:
         block_DV = 64
@@ -758,6 +785,7 @@ def fused_gdr_fwd(
         is_varlen=is_varlen,
         is_cp=is_cp,
         state_v_first=state_v_first,
+        pool_indexed=pool_indexed,
         block_DV=block_DV,
     )
     tilelang_fused_chunk_gdr_fwd_kernel(
@@ -768,6 +796,9 @@ def fused_gdr_fwd(
         g,
         b,
         initial_state,
+        initial_state_indices
+        if initial_state_indices is not None
+        else torch.empty((real_batch_size,), dtype=seqlen_dtype, device=k.device),
         cu_seqlens,
         chunk_offsets,
         cp_seq_map,

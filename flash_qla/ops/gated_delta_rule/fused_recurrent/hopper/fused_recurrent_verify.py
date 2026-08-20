@@ -192,7 +192,8 @@ def fused_recurrent_gdr_verify_fwd(
 def tilelang_fused_recurrent_gdr_verify_gated(
     H, Hg, DK, DV, scale, accum_dtype, qkva_dtype, ab_dtype, gate_dtype, pool_dtype,
     o_dtype, seqlen_dtype, idx_dtype, store_intermediate, disable_state_update,
-    l2norm_eps=1e-6, softplus_thr=20.0, allow_neg_eigval=False, block_DV=128, threads=128,
+    l2norm_eps=1e-6, softplus_thr=20.0, allow_neg_eigval=False, qkv_row_strides=None,
+    block_DV=128, threads=128,
 ):
     """In-kernel fused-gating verify kernel (req #5): takes raw a,b,A_log,dt_bias and
     computes g=-exp(A_log)*softplus(a+dt_bias), beta=sigmoid(b), and qk-l2norm in-kernel."""
@@ -203,6 +204,13 @@ def tilelang_fused_recurrent_gdr_verify_gated(
     cache_steps = T.dynamic("cache_steps")
     qk_shape = (1, total_tokens, Hg, DK)
     v_shape = (1, total_tokens, H, DV)
+    if qkv_row_strides is None:
+        q_row_stride, k_row_stride, v_row_stride = Hg * DK, Hg * DK, H * DV
+    else:
+        q_row_stride, k_row_stride, v_row_stride = qkv_row_strides
+    q_strides = (total_tokens * q_row_stride, q_row_stride, DK, 1)
+    k_strides = (total_tokens * k_row_stride, k_row_stride, DK, 1)
+    v_strides = (total_tokens * v_row_stride, v_row_stride, DV, 1)
     ab_shape = (1, total_tokens, H)
     pool_shape = (num_slots, H, DV, DK)
     ibuf_shape = (num_cache_slots, cache_steps, H, DV, DK)
@@ -211,9 +219,9 @@ def tilelang_fused_recurrent_gdr_verify_gated(
 
     @T.prim_func
     def kernel(
-        q: T.Tensor(qk_shape, qkva_dtype),
-        k: T.Tensor(qk_shape, qkva_dtype),
-        v: T.Tensor(v_shape, qkva_dtype),
+        q: T.StridedTensor(qk_shape, q_strides, qkva_dtype),
+        k: T.StridedTensor(qk_shape, k_strides, qkva_dtype),
+        v: T.StridedTensor(v_shape, v_strides, qkva_dtype),
         a: T.Tensor(ab_shape, ab_dtype),
         b: T.Tensor(ab_shape, ab_dtype),
         A_log: T.Tensor([H], gate_dtype),
@@ -324,6 +332,9 @@ def fused_recurrent_gdr_verify_gated_fwd(
     q, k, v, a, b, A_log, dt_bias, pool, state_indices, cu_seqlens,
     intermediate_states_buffer, intermediate_state_indices, o,
     scale=None, disable_state_update=True, allow_neg_eigval=False,
+    qkv_row_strides=None,
+    block_DV_override=None,
+    threads_override=None,
 ):
     """In-kernel fused-gating verify entry: raw a,b,A_log,dt_bias; computes g/beta + qk-l2norm
     inside the kernel. Graph-safe (all buffers caller-provided)."""
@@ -335,7 +346,16 @@ def fused_recurrent_gdr_verify_gated_fwd(
     store_intermediate = intermediate_states_buffer is not None
 
     grid_base = N * H  # bandwidth sweet spot (autotuned, H100): block_DV=64 @ threads=128
-    block_DV = 64 if grid_base * 2 >= TARGET_NUM_CTAS else 32
+    block_DV = (
+        block_DV_override
+        if block_DV_override is not None
+        else (64 if grid_base * 2 >= TARGET_NUM_CTAS else 32)
+    )
+    threads = (
+        threads_override
+        if threads_override is not None
+        else max(128, block_DV * 2)
+    )
 
     kern = tilelang_fused_recurrent_gdr_verify_gated(
         H, Hg, K, V, scale,
@@ -343,10 +363,362 @@ def fused_recurrent_gdr_verify_gated_fwd(
         pool_dtype=pool.dtype, o_dtype=o.dtype, seqlen_dtype=cu_seqlens.dtype,
         idx_dtype=state_indices.dtype, store_intermediate=store_intermediate,
         disable_state_update=disable_state_update, allow_neg_eigval=allow_neg_eigval,
-        block_DV=block_DV, threads=max(128, block_DV * 2),
+        qkv_row_strides=qkv_row_strides,
+        block_DV=block_DV, threads=threads,
     )
     kern(q, k, v, a, b, A_log, dt_bias, pool, state_indices, cu_seqlens,
          intermediate_state_indices, o, intermediate_states_buffer)
+    return o
+
+
+@tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True})
+def tilelang_fused_recurrent_gdr_decode_head_batched(
+    H, Hg, DK, DV, scale, accum_dtype, qkva_dtype, ab_dtype, a_log_dtype,
+    dt_bias_dtype,
+    pool_dtype, o_dtype, seqlen_dtype, idx_dtype, qkv_row_strides,
+    l2norm_eps=1e-6, softplus_thr=20.0, block_DV=16, threads=64,
+    qk_registers=False,
+):
+    """Paged decode specialization that shares Q/K across a GQA V-head group."""
+    grp = H // Hg
+    M = grp * block_DV
+    total_tokens = T.dynamic("total_tokens")
+    N = T.dynamic("N")
+    num_slots = T.dynamic("num_slots")
+    qk_shape = (1, total_tokens, Hg, DK)
+    v_shape = (1, total_tokens, H, DV)
+    ab_shape = (1, total_tokens, H)
+    pool_shape = (num_slots, H, DV, DK)
+    q_row_stride, k_row_stride, v_row_stride = qkv_row_strides
+    q_strides = (total_tokens * q_row_stride, q_row_stride, DK, 1)
+    k_strides = (total_tokens * k_row_stride, k_row_stride, DK, 1)
+    v_strides = (total_tokens * v_row_stride, v_row_stride, DV, 1)
+    n_vt = (DV + block_DV - 1) // block_DV
+
+    @T.prim_func
+    def kernel(
+        q: T.StridedTensor(qk_shape, q_strides, qkva_dtype),
+        k: T.StridedTensor(qk_shape, k_strides, qkva_dtype),
+        v: T.StridedTensor(v_shape, v_strides, qkva_dtype),
+        a: T.Tensor(ab_shape, ab_dtype),
+        b: T.Tensor(ab_shape, ab_dtype),
+        A_log: T.Tensor([H], a_log_dtype),
+        dt_bias: T.Tensor([H], dt_bias_dtype),
+        pool: T.Tensor(pool_shape, pool_dtype),
+        state_indices: T.Tensor([N], idx_dtype),
+        cu_seqlens: T.Tensor([N + 1], seqlen_dtype),
+        o: T.Tensor(v_shape, o_dtype),
+    ):
+        with T.Kernel(n_vt * N * Hg, threads=threads) as (bbhgv,):
+            bbhg = bbhgv // n_vt
+            bv = bbhgv % n_vt
+            bb = bbhg // Hg
+            hg = bbhg % Hg
+            v0 = bv * block_DV
+            slot = T.alloc_var("int32")
+            seq_start = T.alloc_var("int32")
+            seq_end = T.alloc_var("int32")
+            slot = state_indices[bb]
+            seq_start = cu_seqlens[bb]
+            seq_end = cu_seqlens[bb + 1]
+
+            S = T.alloc_fragment((M, DK), accum_dtype)
+            prod = T.alloc_fragment((M, DK), accum_dtype)
+            q_s = T.alloc_shared((1, DK), qkva_dtype)
+            k_s = T.alloc_shared((1, DK), qkva_dtype)
+            q_n = T.alloc_shared((1, DK), qkva_dtype)
+            k_n = T.alloc_shared((1, DK), qkva_dtype)
+            q_f = T.alloc_fragment((1, DK), accum_dtype)
+            k_f = T.alloc_fragment((1, DK), accum_dtype)
+            q_nr = T.alloc_fragment((1, DK), qkva_dtype)
+            k_nr = T.alloc_fragment((1, DK), qkva_dtype)
+            qsq = T.alloc_fragment((1, DK), accum_dtype)
+            ksq = T.alloc_fragment((1, DK), accum_dtype)
+            ssq = T.alloc_fragment((1,), accum_dtype)
+            q_inv = T.alloc_fragment((1,), accum_dtype)
+            k_inv = T.alloc_fragment((1,), accum_dtype)
+            kS = T.alloc_fragment((M,), accum_dtype)
+            oo = T.alloc_fragment((M,), accum_dtype)
+            vnew = T.alloc_fragment((M,), accum_dtype)
+            decay_f = T.alloc_fragment((M,), accum_dtype)
+            beta_f = T.alloc_fragment((M,), accum_dtype)
+
+            T.clear(S)
+            with T.If(slot >= 0):
+                with T.Then():
+                    for gv, j_k in T.Parallel(M, DK):
+                        S[gv, j_k] = pool[
+                            slot,
+                            hg * grp + gv // block_DV,
+                            v0 + gv % block_DV,
+                            j_k,
+                        ]
+
+            for t in T.serial(seq_end - seq_start):
+                tt = seq_start + t
+                if qk_registers:
+                    for _i, j_k in T.Parallel(1, DK):
+                        q_f[0, j_k] = q[0, tt, hg, j_k]
+                        k_f[0, j_k] = k[0, tt, hg, j_k]
+                        qsq[0, j_k] = q_f[0, j_k] * q_f[0, j_k]
+                        ksq[0, j_k] = k_f[0, j_k] * k_f[0, j_k]
+                    T.reduce_sum(qsq, ssq, dim=1)
+                    q_inv[0] = T.rsqrt(ssq[0] + l2norm_eps)
+                    T.reduce_sum(ksq, ssq, dim=1)
+                    k_inv[0] = T.rsqrt(ssq[0] + l2norm_eps)
+                    # Keep Triton/legacy numerical behavior: normalized Q/K are
+                    # rounded to the input dtype before the recurrent update.
+                    # They remain register-resident, avoiding the shared-memory
+                    # write/read round trip without changing the accumulation type.
+                    for _i, j_k in T.Parallel(1, DK):
+                        q_nr[0, j_k] = q_f[0, j_k] * q_inv[0]
+                        k_nr[0, j_k] = k_f[0, j_k] * k_inv[0]
+                else:
+                    T.copy(q[0, tt : tt + 1, hg, 0:DK], q_s)
+                    T.copy(k[0, tt : tt + 1, hg, 0:DK], k_s)
+                    for _i, j_k in T.Parallel(1, DK):
+                        qsq[0, j_k] = q_s[0, j_k] * q_s[0, j_k]
+                    T.reduce_sum(qsq, ssq, dim=1)
+                    for _i, j_k in T.Parallel(1, DK):
+                        q_n[0, j_k] = q_s[0, j_k] * T.rsqrt(ssq[0] + l2norm_eps)
+                    for _i, j_k in T.Parallel(1, DK):
+                        ksq[0, j_k] = k_s[0, j_k] * k_s[0, j_k]
+                    T.reduce_sum(ksq, ssq, dim=1)
+                    for _i, j_k in T.Parallel(1, DK):
+                        k_n[0, j_k] = k_s[0, j_k] * T.rsqrt(ssq[0] + l2norm_eps)
+
+                for gv in T.Parallel(M):
+                    vh = hg * grp + gv // block_DV
+                    x = a[0, tt, vh] + dt_bias[vh]
+                    sp = T.if_then_else(x > softplus_thr, x, T.log(1.0 + T.exp(x)))
+                    decay_f[gv] = T.exp2((-T.exp(A_log[vh]) * sp) * 1.442695)
+                    beta_f[gv] = T.sigmoid(b[0, tt, vh])
+                for gv, j_k in T.Parallel(M, DK):
+                    S[gv, j_k] *= decay_f[gv]
+                    if qk_registers:
+                        prod[gv, j_k] = k_nr[0, j_k] * S[gv, j_k]
+                    else:
+                        prod[gv, j_k] = k_n[0, j_k] * S[gv, j_k]
+                T.reduce_sum(prod, kS, dim=1)
+                for gv in T.Parallel(M):
+                    vh = hg * grp + gv // block_DV
+                    vv = v0 + gv % block_DV
+                    vnew[gv] = beta_f[gv] * (v[0, tt, vh, vv] - kS[gv])
+                for gv, j_k in T.Parallel(M, DK):
+                    if qk_registers:
+                        S[gv, j_k] += k_nr[0, j_k] * vnew[gv]
+                        prod[gv, j_k] = q_nr[0, j_k] * S[gv, j_k]
+                    else:
+                        S[gv, j_k] += k_n[0, j_k] * vnew[gv]
+                        prod[gv, j_k] = q_n[0, j_k] * S[gv, j_k]
+                T.reduce_sum(prod, oo, dim=1)
+                for gv in T.Parallel(M):
+                    o[
+                        0,
+                        tt,
+                        hg * grp + gv // block_DV,
+                        v0 + gv % block_DV,
+                    ] = oo[gv] * scale
+
+            with T.If(slot >= 0):
+                with T.Then():
+                    for gv, j_k in T.Parallel(M, DK):
+                        pool[
+                            slot,
+                            hg * grp + gv // block_DV,
+                            v0 + gv % block_DV,
+                            j_k,
+                        ] = S[gv, j_k]
+
+    return kernel
+
+
+def fused_recurrent_gdr_decode_head_batched_fwd(
+    q, k, v, a, b, A_log, dt_bias, pool, state_indices, cu_seqlens, o,
+    scale=None, qkv_row_strides=None, block_DV=16, threads=64,
+    qk_registers=False,
+):
+    _, _, Hg, K = k.shape
+    _, _, H, V = v.shape
+    assert K == V == 128 and H % Hg == 0 and H // Hg in (2, 4)
+    scale = scale if scale is not None else K**-0.5
+    if qkv_row_strides is None:
+        qkv_row_strides = (Hg * K, Hg * K, H * V)
+    kern = tilelang_fused_recurrent_gdr_decode_head_batched(
+        H, Hg, K, V, scale,
+        accum_dtype="float32", qkva_dtype=q.dtype, ab_dtype=a.dtype,
+        a_log_dtype=A_log.dtype, dt_bias_dtype=dt_bias.dtype,
+        pool_dtype=pool.dtype, o_dtype=o.dtype,
+        seqlen_dtype=cu_seqlens.dtype, idx_dtype=state_indices.dtype,
+        qkv_row_strides=qkv_row_strides, block_DV=block_DV, threads=threads,
+        qk_registers=qk_registers,
+    )
+    kern(q, k, v, a, b, A_log, dt_bias, pool, state_indices, cu_seqlens, o)
+    return o
+
+
+@tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True})
+def tilelang_fused_recurrent_gdr_packed_decode_head_batched(
+    H, Hg, DK, DV, scale, accum_dtype, qkv_dtype, ab_dtype,
+    a_log_dtype, dt_bias_dtype, pool_dtype, o_dtype, idx_dtype,
+    block_DV=8, threads=64,
+):
+    """SGLang packed GDN decode.
+
+    Consume the conv1d projection row directly as ``[Q | K | V]``.  Q/K/V
+    extraction, Q/K normalization, gate construction, recurrent update, and
+    output projection all remain in this one TileLang kernel.  A_log and
+    dt_bias deliberately have independent ABI dtypes; both are promoted to
+    FP32 registers before transcendental math.
+    """
+    grp = H // Hg
+    M = grp * block_DV
+    N = T.dynamic("N")
+    num_slots = T.dynamic("num_slots")
+    qkv_dim = 2 * Hg * DK + H * DV
+    mixed_shape = (N, qkv_dim)
+    ab_shape = (N, H)
+    pool_shape = (num_slots, H, DV, DK)
+    out_shape = (N, 1, H, DV)
+    n_vt = (DV + block_DV - 1) // block_DV
+
+    @T.prim_func
+    def kernel(
+        mixed_qkv: T.Tensor(mixed_shape, qkv_dtype),
+        a: T.Tensor(ab_shape, ab_dtype),
+        b: T.Tensor(ab_shape, ab_dtype),
+        A_log: T.Tensor([H], a_log_dtype),
+        dt_bias: T.Tensor([H], dt_bias_dtype),
+        pool: T.Tensor(pool_shape, pool_dtype),
+        state_indices: T.Tensor([N], idx_dtype),
+        o: T.Tensor(out_shape, o_dtype),
+    ):
+        with T.Kernel(n_vt * N * Hg, threads=threads) as (bbhgv,):
+            bbhg = bbhgv // n_vt
+            bv = bbhgv % n_vt
+            bb = bbhg // Hg
+            hg = bbhg % Hg
+            v0 = bv * block_DV
+            slot = T.alloc_var("int32")
+            slot = state_indices[bb]
+
+            S = T.alloc_fragment((M, DK), accum_dtype)
+            prod = T.alloc_fragment((M, DK), accum_dtype)
+            q_f = T.alloc_fragment((1, DK), accum_dtype)
+            k_f = T.alloc_fragment((1, DK), accum_dtype)
+            q_nr = T.alloc_fragment((1, DK), qkv_dtype)
+            k_nr = T.alloc_fragment((1, DK), qkv_dtype)
+            qsq = T.alloc_fragment((1, DK), accum_dtype)
+            ksq = T.alloc_fragment((1, DK), accum_dtype)
+            ssq = T.alloc_fragment((1,), accum_dtype)
+            q_inv = T.alloc_fragment((1,), accum_dtype)
+            k_inv = T.alloc_fragment((1,), accum_dtype)
+            kS = T.alloc_fragment((M,), accum_dtype)
+            oo = T.alloc_fragment((M,), accum_dtype)
+            vnew = T.alloc_fragment((M,), accum_dtype)
+            decay_f = T.alloc_fragment((M,), accum_dtype)
+            beta_f = T.alloc_fragment((M,), accum_dtype)
+
+            T.clear(S)
+            with T.If(slot >= 0):
+                with T.Then():
+                    for gv, j_k in T.Parallel(M, DK):
+                        S[gv, j_k] = pool[
+                            slot,
+                            hg * grp + gv // block_DV,
+                            v0 + gv % block_DV,
+                            j_k,
+                        ]
+
+            # Q and K are views into the same packed projection row.  Loading
+            # them directly avoids materialized split/contiguous tensors.
+            for _i, j_k in T.Parallel(1, DK):
+                q_f[0, j_k] = mixed_qkv[bb, hg * DK + j_k]
+                k_f[0, j_k] = mixed_qkv[bb, Hg * DK + hg * DK + j_k]
+                qsq[0, j_k] = q_f[0, j_k] * q_f[0, j_k]
+                ksq[0, j_k] = k_f[0, j_k] * k_f[0, j_k]
+            T.reduce_sum(qsq, ssq, dim=1)
+            q_inv[0] = T.rsqrt(ssq[0] + 1e-6)
+            T.reduce_sum(ksq, ssq, dim=1)
+            k_inv[0] = T.rsqrt(ssq[0] + 1e-6)
+            for _i, j_k in T.Parallel(1, DK):
+                # Preserve the production Triton rounding point.
+                q_nr[0, j_k] = q_f[0, j_k] * q_inv[0]
+                k_nr[0, j_k] = k_f[0, j_k] * k_inv[0]
+
+            for gv in T.Parallel(M):
+                vh = hg * grp + gv // block_DV
+                x = T.cast(a[bb, vh], accum_dtype) + T.cast(
+                    dt_bias[vh], accum_dtype
+                )
+                sp = T.if_then_else(
+                    x > 20.0, x, T.log(1.0 + T.exp(x))
+                )
+                decay_f[gv] = T.exp2(
+                    (-T.exp(T.cast(A_log[vh], accum_dtype)) * sp) * 1.442695
+                )
+                beta_f[gv] = T.sigmoid(T.cast(b[bb, vh], accum_dtype))
+
+            for gv, j_k in T.Parallel(M, DK):
+                S[gv, j_k] *= decay_f[gv]
+                prod[gv, j_k] = k_nr[0, j_k] * S[gv, j_k]
+            T.reduce_sum(prod, kS, dim=1)
+            for gv in T.Parallel(M):
+                vh = hg * grp + gv // block_DV
+                vv = v0 + gv % block_DV
+                v_offset = 2 * Hg * DK + vh * DV + vv
+                vnew[gv] = beta_f[gv] * (
+                    T.cast(mixed_qkv[bb, v_offset], accum_dtype) - kS[gv]
+                )
+            for gv, j_k in T.Parallel(M, DK):
+                S[gv, j_k] += k_nr[0, j_k] * vnew[gv]
+                prod[gv, j_k] = q_nr[0, j_k] * S[gv, j_k]
+            T.reduce_sum(prod, oo, dim=1)
+            for gv in T.Parallel(M):
+                vh = hg * grp + gv // block_DV
+                vv = v0 + gv % block_DV
+                o[bb, 0, vh, vv] = T.if_then_else(
+                    slot >= 0, oo[gv] * scale, 0.0
+                )
+
+            with T.If(slot >= 0):
+                with T.Then():
+                    for gv, j_k in T.Parallel(M, DK):
+                        pool[
+                            slot,
+                            hg * grp + gv // block_DV,
+                            v0 + gv % block_DV,
+                            j_k,
+                        ] = S[gv, j_k]
+
+    return kernel
+
+
+def fused_recurrent_gdr_packed_decode_head_batched_fwd(
+    mixed_qkv, a, b, A_log, dt_bias, pool, state_indices, o,
+    scale=None, num_v_heads=None, head_v_dim=None,
+    block_DV=8, threads=64,
+):
+    batch, qkv_dim = mixed_qkv.shape
+    H = num_v_heads or pool.shape[-3]
+    DV = head_v_dim or pool.shape[-2]
+    DK = pool.shape[-1]
+    qk_dim = qkv_dim - H * DV
+    assert qk_dim > 0 and qk_dim % (2 * DK) == 0
+    Hg = qk_dim // (2 * DK)
+    assert DK == DV == 128 and H % Hg == 0 and H // Hg in (2, 4)
+    assert mixed_qkv.stride(-1) == 1 and mixed_qkv.stride(0) == qkv_dim
+    assert a.shape == b.shape == (batch, H)
+    scale = scale if scale is not None else DK**-0.5
+    kern = tilelang_fused_recurrent_gdr_packed_decode_head_batched(
+        H, Hg, DK, DV, scale,
+        accum_dtype="float32", qkv_dtype=mixed_qkv.dtype,
+        ab_dtype=a.dtype, a_log_dtype=A_log.dtype,
+        dt_bias_dtype=dt_bias.dtype, pool_dtype=pool.dtype,
+        o_dtype=o.dtype, idx_dtype=state_indices.dtype,
+        block_DV=block_DV, threads=threads,
+    )
+    kern(mixed_qkv, a, b, A_log, dt_bias, pool, state_indices, o)
     return o
 
 
