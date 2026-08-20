@@ -1,0 +1,220 @@
+{
+  "recurrent": {
+    "checkpoints": {
+      "1": {
+        "output": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 0.9999999403953552,
+          "a_norm": 0.21181689202785492,
+          "b_norm": 0.21181689202785492,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        },
+        "state": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 1.0,
+          "a_norm": 30.179304122924805,
+          "b_norm": 30.179304122924805,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        }
+      },
+      "8": {
+        "output": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 1.0,
+          "a_norm": 0.2735094726085663,
+          "b_norm": 0.2735094726085663,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        },
+        "state": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 1.0000001192092896,
+          "a_norm": 40.93156433105469,
+          "b_norm": 40.93156433105469,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        }
+      },
+      "32": {
+        "output": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 1.0,
+          "a_norm": 0.3442808985710144,
+          "b_norm": 0.3442808985710144,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        },
+        "state": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 1.0,
+          "a_norm": 44.79282760620117,
+          "b_norm": 44.79282760620117,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        }
+      },
+      "64": {
+        "output": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 0.9999999403953552,
+          "a_norm": 0.2654014229774475,
+          "b_norm": 0.2654014229774475,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        },
+        "state": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 1.0,
+          "a_norm": 41.65234375,
+          "b_norm": 41.65234375,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        }
+      },
+      "256": {
+        "output": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 1.0,
+          "a_norm": 0.3349215090274811,
+          "b_norm": 0.3349215090274811,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        },
+        "state": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 0.9999999403953552,
+          "a_norm": 42.87330627441406,
+          "b_norm": 42.87330627441406,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        }
+      }
+    },
+    "untouched_slots": {
+      "0": {
+        "max_abs": 0.0,
+        "rmse": 0.0,
+        "cosine": 0.9999998807907104,
+        "a_norm": 7.239006519317627,
+        "b_norm": 7.239006519317627,
+        "norm_drift_rel": 0.0,
+        "finite": true
+      },
+      "1": {
+        "max_abs": 0.0,
+        "rmse": 0.0,
+        "cosine": 1.0,
+        "a_norm": 7.255755424499512,
+        "b_norm": 7.255755424499512,
+        "norm_drift_rel": 0.0,
+        "finite": true
+      },
+      "3": {
+        "max_abs": 0.0,
+        "rmse": 0.0,
+        "cosine": 1.0,
+        "a_norm": 7.248973846435547,
+        "b_norm": 7.248973846435547,
+        "norm_drift_rel": 0.0,
+        "finite": true
+      },
+      "4": {
+        "max_abs": 0.0,
+        "rmse": 0.0,
+        "cosine": 1.0,
+        "a_norm": 7.2323150634765625,
+        "b_norm": 7.2323150634765625,
+        "norm_drift_rel": 0.0,
+        "finite": true
+      }
+    }
+  },
+  "negative_slot": {
+    "output_finite": true,
+    "output_vs_baseline": {
+      "max_abs": 0.0,
+      "rmse": 0.0,
+      "cosine": 1.0,
+      "a_norm": 1.3021217584609985,
+      "b_norm": 1.3021217584609985,
+      "norm_drift_rel": 0.0,
+      "finite": true
+    },
+    "live_slots_unchanged": {
+      "max_abs": 0.0,
+      "rmse": 0.0,
+      "cosine": 1.0,
+      "a_norm": 12.539447784423828,
+      "b_norm": 12.539447784423828,
+      "norm_drift_rel": 0.0,
+      "finite": true
+    },
+    "scratch_slot_vs_baseline": {
+      "max_abs": 0.0,
+      "rmse": 0.0,
+      "cosine": 1.0000001192092896,
+      "a_norm": 41.51726531982422,
+      "b_norm": 41.51726531982422,
+      "norm_drift_rel": 0.0,
+      "finite": true
+    },
+    "scratch_slot_changed": true
+  },
+  "cuda_graph": {
+    "capture_succeeded": true,
+    "replays": {
+      "1": {
+        "output": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 1.0,
+          "a_norm": 3.563441276550293,
+          "b_norm": 3.563441276550293,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        },
+        "state": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 1.0,
+          "a_norm": 42.106536865234375,
+          "b_norm": 42.106536865234375,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        }
+      },
+      "2": {
+        "output": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 1.0,
+          "a_norm": 3.5697624683380127,
+          "b_norm": 3.5697624683380127,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        },
+        "state": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "cosine": 1.0,
+          "a_norm": 42.106536865234375,
+          "b_norm": 42.106536865234375,
+          "norm_drift_rel": 0.0,
+          "finite": true
+        }
+      }
+    }
+  }
+}

@@ -4,7 +4,7 @@
 import torch
 import tilelang
 
-from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets
+from flash_qla.utils import l2norm_fwd, l2norm_qk_fwd, l2norm_bwd, prepare_chunk_offsets
 from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
 
 if tilelang.contrib.nvcc.get_target_compute_version() == "9.0":
@@ -28,6 +28,53 @@ else:
 from .cp_context import intra_card_cp_preprocess, intra_card_cp_preprocess_bwd, _calc_cp_seqs, _create_cu_seqlens
 
 from flash_qla.utils import input_guard
+
+
+@torch.compiler.disable
+def chunk_gated_delta_rule_pool_inference(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    *,
+    initial_state_source: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+    state_v_first: bool = True,
+    block_DV_override: int | None = None,
+):
+    """Inference-only pool-indexed GDN Prefill for SGLang.
+
+    The fused TileLang forward kernel reads and updates selected slots in the
+    FP32 recurrent-state pool directly.  It intentionally disables Auto-CP:
+    serving never runs backward, and the current SM90 Auto-CP heuristic adds
+    substantial fixed overhead for the Qwen3.6 TP1 shapes.
+    """
+    if use_qk_l2norm_in_kernel:
+        q, k = l2norm_qk_fwd(q, k)
+    g = chunk_local_cumsum(g=g, cu_seqlens=cu_seqlens, chunk_size=CHUNK_SIZE)
+    A = kkt_solve(k=k, b=beta, cu_seqlens=cu_seqlens, chunk_size=CHUNK_SIZE)
+    o, _, _ = fused_gdr_fwd(
+        q=q,
+        k=k,
+        v=v,
+        a=A,
+        g=g,
+        b=beta,
+        scale=scale,
+        initial_state=initial_state_source,
+        initial_state_indices=initial_state_indices,
+        output_final_state=True,
+        output_h=False,
+        output_o=True,
+        cu_seqlens=cu_seqlens,
+        state_v_first=state_v_first,
+        block_DV_override=block_DV_override,
+    )
+    return o
 
 
 def chunk_gated_delta_rule_fwd(

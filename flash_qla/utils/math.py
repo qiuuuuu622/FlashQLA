@@ -36,6 +36,36 @@ def l2norm_fwd(
 
 
 @torch.compile
+def l2norm_qk_fwd_compiled(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    eps: float = 1e-6,
+):
+    """Normalize inference Q/K together without materializing rstd outputs."""
+    q_f32 = q.to(torch.float32)
+    k_f32 = k.to(torch.float32)
+    q_rstd = torch.rsqrt((q_f32 * q_f32).sum(dim=-1, keepdim=True) + eps)
+    k_rstd = torch.rsqrt((k_f32 * k_f32).sum(dim=-1, keepdim=True) + eps)
+    return (q * q_rstd).to(q.dtype), (k * k_rstd).to(k.dtype)
+
+
+def l2norm_qk_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    eps: float = 1e-6,
+):
+    assert q.shape == k.shape
+    assert q.stride(-1) == k.stride(-1) == 1
+    raw_shape = q.shape
+    q_2d = q.view(-1, raw_shape[-1])
+    k_2d = k.view(-1, raw_shape[-1])
+    torch._dynamo.mark_dynamic(q_2d, 0)
+    torch._dynamo.mark_dynamic(k_2d, 0)
+    q_out, k_out = l2norm_qk_fwd_compiled(q_2d, k_2d, eps)
+    return q_out.view(raw_shape), k_out.view(raw_shape)
+
+
+@torch.compile
 def l2norm_bwd_compiled(
     dy: torch.Tensor,
     y: torch.Tensor,
@@ -73,7 +103,6 @@ def l2norm_bwd(
 
 
 class L2NormFunction(torch.autograd.Function):
-
     @staticmethod
     @input_guard
     def forward(
