@@ -120,3 +120,56 @@ state-cosine gates. A strict state-norm drift threshold of 1% was exceeded in
 2 of 5 B1×2048, 256-step seeds, with a maximum observed drift of 1.498%.
 Consequently, this end-to-end campaign is exploratory performance evidence,
 not a declaration that the numerical gate is resolved.
+
+## Fused Q/K normalization follow-up
+
+The follow-up optimization keeps the same pool-native backend semantics and
+replaces the two inference-only Q and K L2Norm calls with one compiled fused
+Q/K operation. A strict ABBA component comparison against commit `184d4f9`
+covered 393 empirical workload shapes plus 20 boundary shapes. The
+frequency-weighted component P50 improved from 0.436164 ms to 0.384896 ms, a
+1.13320x speedup or 11.7543% latency reduction. All 413 output/state
+comparisons were exact, as were the 256-step recurrent, slot-isolation, scratch
+slot, and CUDA Graph gates.
+
+The SGLang follow-up repeated the two-round GPU/CPU-affinity exchange described
+above. FlashQLA used the fused Q/K pool-native Prefill path; Triton remained the
+Prefill baseline. Both sides continued to use Triton Decode, FA3 full
+attention, fixed 128-token output, disabled RadixCache, and otherwise identical
+server and workload settings. Each cell is `FlashQLA / Triton (relative
+change)`; lower latency and higher throughput are better.
+
+### Follow-up pooled means
+
+| Concurrency | TTFT mean (ms) | TPOT mean (ms) | Token ITL mean (ms) | E2E mean (ms) | Output throughput (tok/s) |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 3262.47 / 3422.36 (-4.67%) | 45.407 / 46.931 (-3.25%) | 45.739 / 47.270 (-3.24%) | 9029.20 / 9382.64 (-3.77%) | 849.56 / 817.66 (+3.90%) |
+| 32 | 1668.67 / 1762.37 (-5.32%) | 25.812 / 26.574 (-2.87%) | 26.014 / 26.757 (-2.78%) | 4946.75 / 5137.24 (-3.71%) | 793.43 / 764.31 (+3.81%) |
+| 16 | 971.02 / 1044.92 (-7.07%) | 14.560 / 14.733 (-1.17%) | 14.653 / 14.843 (-1.28%) | 2820.19 / 2915.97 (-3.28%) | 707.97 / 684.67 (+3.40%) |
+| 8 | 599.18 / 633.03 (-5.35%) | 8.855 / 8.981 (-1.41%) | 8.908 / 9.039 (-1.45%) | 1723.70 / 1773.66 (-2.82%) | 593.83 / 577.11 (+2.90%) |
+| 4 | 353.93 / 368.69 (-4.00%) | 6.157 / 6.247 (-1.43%) | 6.199 / 6.295 (-1.52%) | 1135.90 / 1162.02 (-2.25%) | 450.21 / 440.11 (+2.29%) |
+| 2 | 212.37 / 223.65 (-5.04%) | 4.826 / 4.844 (-0.36%) | 4.855 / 4.881 (-0.54%) | 825.31 / 838.83 (-1.61%) | 309.99 / 304.98 (+1.64%) |
+| 1 | 157.50 / 164.34 (-4.16%) | 3.925 / 3.926 (-0.04%) | 3.952 / 3.954 (-0.05%) | 655.92 / 662.96 (-1.06%) | 195.13 / 193.06 (+1.07%) |
+
+### Earlier margin to follow-up margin
+
+This cross-campaign table does not replace the strict component A/B. It shows
+whether the FlashQLA-versus-Triton end-to-end margin grew after the accepted
+optimization.
+
+| Concurrency | TTFT margin, earlier to follow-up | E2E margin, earlier to follow-up | Throughput margin, earlier to follow-up |
+|---:|---:|---:|---:|
+| 64 | -4.29% to -4.67% | -3.07% to -3.77% | +3.25% to +3.90% |
+| 32 | -6.16% to -5.32% | -3.10% to -3.71% | +3.16% to +3.81% |
+| 16 | -3.13% to -7.07% | -2.72% to -3.28% | +2.79% to +3.40% |
+| 8 | -4.77% to -5.35% | -2.37% to -2.82% | +2.43% to +2.90% |
+| 4 | -6.01% to -4.00% | -1.77% to -2.25% | +1.78% to +2.29% |
+| 2 | -3.87% to -5.04% | -1.18% to -1.61% | +1.18% to +1.64% |
+| 1 | -3.59% to -4.16% | -0.87% to -1.06% | +0.88% to +1.07% |
+
+The follow-up E2E and output-throughput margins improved at all seven
+concurrency levels. The TTFT margin improved at five of seven levels and was
+smaller at concurrency 32 and 4, so it is more sensitive to cross-campaign
+scheduling noise. Full percentile tables, component profiling, rejected Hopper
+experiments, commands, and raw-result locations are recorded in
+[`hopper_prefill_optimization_h100.md`](hopper_prefill_optimization_h100.md).

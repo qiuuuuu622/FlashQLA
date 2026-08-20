@@ -4,7 +4,7 @@
 import torch
 import tilelang
 
-from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets
+from flash_qla.utils import l2norm_fwd, l2norm_qk_fwd, l2norm_bwd, prepare_chunk_offsets
 from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
 
 if tilelang.contrib.nvcc.get_target_compute_version() == "9.0":
@@ -54,8 +54,7 @@ def chunk_gated_delta_rule_pool_inference(
     substantial fixed overhead for the Qwen3.6 TP1 shapes.
     """
     if use_qk_l2norm_in_kernel:
-        q, _ = l2norm_fwd(q)
-        k, _ = l2norm_fwd(k)
+        q, k = l2norm_qk_fwd(q, k)
     g = chunk_local_cumsum(g=g, cu_seqlens=cu_seqlens, chunk_size=CHUNK_SIZE)
     A = kkt_solve(k=k, b=beta, cu_seqlens=cu_seqlens, chunk_size=CHUNK_SIZE)
     o, _, _ = fused_gdr_fwd(
